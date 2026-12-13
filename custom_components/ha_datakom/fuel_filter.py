@@ -8,7 +8,11 @@
   когда медиана ушла от него на HYSTERESIS и больше (заправка видна сразу, дрожание - нет);
 - на ходу уровень - уровень в покое перед пуском минус то, насколько упали показания
   относительно своей «базы» этого запуска (медиана первых BASELINE секунд работы);
-  сдвиг датчика при этом сокращается. На ходу уровень не растёт;
+  сдвиг датчика при этом сокращается. На ходу уровень не растёт - кроме заправки на ходу:
+  если медиана последних REFUEL_WINDOW секунд выше ожидаемого показания на REFUEL_JUMP и больше,
+  уровень поднимается на эту разницу, а база отсчёта переносится на новые показания (дальше
+  убыль считается от них). Ещё REFUEL_SETTLE секунд после этого уровень может подрасти и на
+  меньший шаг (REFUEL_STEP) - заправка обычно идёт несколько минут;
 - первые SETTLE секунд после остановки остаётся последнее значение (показания возвращаются).
 """
 
@@ -22,6 +26,10 @@ REST_WINDOW = 1800
 BASELINE = 300
 SETTLE = 120
 HYSTERESIS = 1.0
+REFUEL_WINDOW = 120
+REFUEL_JUMP = 5.0
+REFUEL_STEP = 1.5
+REFUEL_SETTLE = 600
 
 
 class FuelLevelFilter:
@@ -35,6 +43,8 @@ class FuelLevelFilter:
         self.mode_since: float | None = None
         self.start_level: float | None = None
         self.baseline: float | None = None
+        self.segment_since: float | None = None
+        self.refuel_at: float | None = None
         self.raw: float | None = None
         self.liters_per_percent: float | None = None
 
@@ -45,7 +55,7 @@ class FuelLevelFilter:
         except (TypeError, ValueError):
             self.level = None
         self.running = attributes.get("mode") == "running"
-        for key in ("mode_since", "start_level", "baseline", "liters_per_percent"):
+        for key in ("mode_since", "start_level", "baseline", "segment_since", "refuel_at", "liters_per_percent"):
             value = attributes.get(key)
             setattr(self, key, float(value) if isinstance(value, (int, float)) else None)
 
@@ -58,6 +68,8 @@ class FuelLevelFilter:
             "mode_since": self.mode_since,
             "start_level": self.start_level,
             "baseline": self.baseline,
+            "segment_since": self.segment_since,
+            "refuel_at": self.refuel_at,
         }
 
     @property
@@ -92,6 +104,8 @@ class FuelLevelFilter:
                 # Пуск: стартовый уровень - последний уровень в покое
                 self.start_level = self.level if self.level is not None else raw
                 self.baseline = None
+                self.segment_since = None
+                self.refuel_at = None
             self.running = running
             self.mode_since = now
 
@@ -108,9 +122,32 @@ class FuelLevelFilter:
                 self.level = self.start_level
                 return
             self.baseline = median(self._window(now, BASELINE, since=self.mode_since))
-        current = median(self._window(now, WINDOW, since=self.mode_since))
+            self.segment_since = self.mode_since
+        since = self.segment_since if self.segment_since is not None else self.mode_since
+        self._check_refuel(now, since)
+        since = self.segment_since if self.segment_since is not None else self.mode_since
+        current = median(self._window(now, WINDOW, since=since))
         value = self.start_level - max(0.0, self.baseline - current)
         self.level = round(min(self.level, value) if self.level is not None else value, 1)
+
+    def _check_refuel(self, now: float, since: float) -> None:
+        """Заправка на ходу: показания устойчиво выше ожидаемых - поднять уровень и перенести базу."""
+        if self.level is None or now - since < REFUEL_WINDOW:
+            return
+        recent = self._window(now, REFUEL_WINDOW, since=since)
+        if not recent:
+            return
+        short = median(recent)
+        expected = self.baseline - (self.start_level - self.level)
+        rise = short - expected
+        settling = self.refuel_at is not None and now - self.refuel_at < REFUEL_SETTLE
+        if rise < (REFUEL_STEP if settling else REFUEL_JUMP):
+            return
+        self.level = round(min(100.0, self.level + rise), 1)
+        self.start_level = self.level
+        self.baseline = short
+        self.segment_since = now - REFUEL_WINDOW
+        self.refuel_at = now
 
     def _update_rest(self, now: float) -> None:
         if self.level is not None and now - self.mode_since < SETTLE:
